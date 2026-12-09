@@ -6,6 +6,7 @@
 if JisSleepMenubar then pcall(function() JisSleepMenubar:delete() end) JisSleepMenubar = nil end
 if JisCaffeineSleepWatcher then pcall(function() JisCaffeineSleepWatcher:stop() end) JisCaffeineSleepWatcher = nil end
 if JisCaffeineLidWatcher then pcall(function() JisCaffeineLidWatcher:stop() end) JisCaffeineLidWatcher = nil end
+if JisCaffeineLidTask then pcall(function() JisCaffeineLidTask:terminate() end) JisCaffeineLidTask = nil end
 
 -- 重载时始终回到系统默认睡眠策略，避免忘记关闭防休眠后持续耗电。
 local isSleepPrevented = false
@@ -30,6 +31,15 @@ local function updateDisplay()
     hs.caffeinate.set("displayIdle", isSleepPrevented, true)
     hs.settings.set("caffeine_isSleepPrevented", isSleepPrevented)
 
+    -- 合盖兜底轮询只在防休眠开启时运行，关闭时完全不轮询
+    if _G.JisCaffeineLidWatcher then
+        if isSleepPrevented then
+            _G.JisCaffeineLidWatcher:start()
+        else
+            _G.JisCaffeineLidWatcher:stop()
+        end
+    end
+
     if not _G.JisSleepMenubar then return end
 
     local icon = isSleepPrevented and activeIcon or inactiveIcon
@@ -46,9 +56,53 @@ local function updateDisplay()
 
 end
 
-local function lidIsClosed()
-    local output = hs.execute("/usr/sbin/ioreg -r -k AppleClamshellState -d 4")
-    return output and output:match('"AppleClamshellState"%s*=%s*Yes') ~= nil
+local pendingLidCallbacks = {}
+
+-- 异步检测合盖状态：直接调用 /usr/sbin/ioreg（不经 /bin/sh、不阻塞 Hammerspoon 主线程）
+local function checkLidClosedAsync(callback)
+    if type(callback) == "function" then
+        table.insert(pendingLidCallbacks, callback)
+    end
+
+    if _G.JisCaffeineLidTask and _G.JisCaffeineLidTask:isRunning() then
+        return
+    end
+
+    local task
+    task = hs.task.new("/usr/sbin/ioreg", function(exitCode, stdOut)
+        if _G.JisCaffeineLidTask ~= task then
+            return
+        end
+        _G.JisCaffeineLidTask = nil
+
+        local closed = exitCode == 0 and stdOut ~= nil and stdOut:match('"AppleClamshellState"%s*=%s*Yes') ~= nil
+        local callbacks = pendingLidCallbacks
+        pendingLidCallbacks = {}
+        for _, cb in ipairs(callbacks) do
+            cb(closed)
+        end
+    end, { "-r", "-k", "AppleClamshellState", "-d", "4" })
+
+    if not task then
+        local callbacks = pendingLidCallbacks
+        pendingLidCallbacks = {}
+        for _, cb in ipairs(callbacks) do
+            cb(false)
+        end
+        return
+    end
+
+    _G.JisCaffeineLidTask = task
+    if not task:start() then
+        if _G.JisCaffeineLidTask == task then
+            _G.JisCaffeineLidTask = nil
+        end
+        local callbacks = pendingLidCallbacks
+        pendingLidCallbacks = {}
+        for _, cb in ipairs(callbacks) do
+            cb(false)
+        end
+    end
 end
 
 local function disableForLidClose()
@@ -62,14 +116,16 @@ end
 _G.JisSleepMenubar = hs.menubar.new()
 if _G.JisSleepMenubar then
     _G.JisSleepMenubar:setClickCallback(function()
-        if lidIsClosed() then
-            isSleepPrevented = false
+        checkLidClosedAsync(function(closed)
+            if closed then
+                isSleepPrevented = false
+                updateDisplay()
+                hs.alert.show("合盖状态：保持正常休眠")
+                return
+            end
+            isSleepPrevented = not isSleepPrevented
             updateDisplay()
-            hs.alert.show("合盖状态：保持正常休眠")
-            return
-        end
-        isSleepPrevented = not isSleepPrevented
-        updateDisplay()
+        end)
     end)
     updateDisplay()
 end
@@ -84,9 +140,14 @@ if _G.JisCaffeineSleepWatcher then
     _G.JisCaffeineSleepWatcher:start()
 end
 
--- 外接显示器合盖模式未必触发 systemWillSleep，轮询作为兜底保护。
-_G.JisCaffeineLidWatcher = hs.timer.doEvery(1, function()
-    if lidIsClosed() then
-        disableForLidClose()
-    end
+-- 首次加载时 isSleepPrevented 为 false，兜底轮询保持停止状态（见 updateDisplay）。
+
+-- 外接显示器合盖模式未必触发 systemWillSleep，异步轮询作为兜底保护。
+-- 间隔 10 秒，经 hs.task 异步执行 ioreg，避免阻塞主线程。
+_G.JisCaffeineLidWatcher = hs.timer.new(10, function()
+    checkLidClosedAsync(function(closed)
+        if closed then
+            disableForLidClose()
+        end
+    end)
 end)
